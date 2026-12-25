@@ -269,7 +269,11 @@ body.obsidian-highlighter-active {
 	}
 
 	&[data-notes] {
-		border-bottom: 2px dotted rgba(180, 120, 0, 0.85);
+		background-color: rgba(255, 170, 0, 0.38);
+
+		&.obsidian-highlight-overlay-dark {
+			background-color: rgba(255, 170, 0, 0.28);
+		}
 	}
 }
 
@@ -284,9 +288,7 @@ body.obsidian-highlighter-active {
 }
 
 ::highlight(obsidian-highlight-note) {
-	background-color: rgba(255, 210, 0, 0.42);
-	text-decoration: underline dotted rgba(180, 120, 0, 0.85);
-	text-underline-offset: 2px;
+	background-color: rgba(255, 170, 0, 0.38);
 }
 
 // Floating toolbar for an active highlight (Note + Remove, plus optional note preview).
