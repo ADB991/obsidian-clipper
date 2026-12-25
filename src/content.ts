@@ -93,7 +93,7 @@ declare global {
 		extractedContent: { [key: string]: string };
 		schemaOrgData: any;
 		fullHtml: string;
-		highlights: string[];
+		highlights: highlighter.AnyHighlightData[];
 		title: string;
 		description: string;
 		domain: string;
@@ -277,7 +277,7 @@ declare global {
 					extractedContent: extractedContent,
 					favicon: defuddled.favicon,
 					fullHtml: cleanedHtml,
-					highlights: highlighter.getHighlights(),
+					highlights: highlighter.getHighlightData(),
 					image: defuddled.image,
 					language: defuddled.language || '',
 					parseTime: defuddled.parseTime,
@@ -461,6 +461,9 @@ declare global {
 		invalidateHighlightCache: highlighter.invalidateHighlightCache,
 		repositionHighlights: highlighter.repositionHighlights,
 		getHighlights: highlighter.getHighlights,
+		getHighlightData: highlighter.getHighlightData,
+		getHighlightNotes: highlighter.getHighlightNotes,
+		setHighlightNotes: highlighter.setHighlightNotes,
 		setPageUrl: highlighter.setPageUrl,
 		setPageTitle: highlighter.setPageTitle,
 		updatePageDomainSettings: highlighter.updatePageDomainSettings,

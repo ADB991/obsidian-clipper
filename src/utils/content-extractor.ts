@@ -5,7 +5,7 @@ import { buildVariables, addSchemaOrgDataToVariables } from './shared';
 import browser from './browser-polyfill';
 import { debugLog } from './debug';
 import dayjs from 'dayjs';
-import { AnyHighlightData, TextHighlightData, HighlightData, collapseGroupsForExport } from './highlighter';
+import { AnyHighlightData, TextHighlightData, HighlightData, collapseGroupsForExport, groupHighlights } from './highlighter';
 import { generalSettings } from './storage-utils';
 import {
 	getElementByXPath,
@@ -153,11 +153,16 @@ export async function initializePageContent(
 		}
 
 		// Process highlights after getting the base content
+		const highlightFootnotes: string[] = [];
 		if (generalSettings.highlighterEnabled && generalSettings.highlightBehavior !== 'no-highlights' && highlights && highlights.length > 0) {
-			content = processHighlights(content, highlights);
+			content = processHighlights(content, highlights, highlightFootnotes);
 		}
 
-		const markdownBody = createMarkdownContent(content, currentUrl);
+		const cleanContentHtml = stripHighlightFootnoteTokens(content);
+		const markdownBody = applyHighlightFootnotes(
+			createMarkdownContent(content, currentUrl),
+			highlightFootnotes
+		);
 
 		const highlightsData = collapseGroupsForExport(highlights, c => createMarkdownContent(c, currentUrl));
 
@@ -167,7 +172,7 @@ export async function initializePageContent(
 			title,
 			author,
 			content: markdownBody,
-			contentHtml: content,
+			contentHtml: cleanContentHtml,
 			url: currentUrl,
 			fullHtml,
 			description,
@@ -201,7 +206,74 @@ export async function initializePageContent(
 	}
 }
 
-export function processHighlights(content: string, highlights: AnyHighlightData[]): string {
+const FOOTNOTE_TOKEN_PREFIX = 'OBSIDIANHLNOTE';
+const FOOTNOTE_TOKEN_SUFFIX = 'END';
+const FOOTNOTE_TOKEN_REGEX = /OBSIDIANHLNOTE(\d+)END/g;
+
+export function stripHighlightFootnoteTokens(text: string): string {
+	return text.replace(FOOTNOTE_TOKEN_REGEX, '');
+}
+
+function formatFootnoteDefinition(label: string, note: string): string {
+	const lines = note.split(/\r?\n/);
+	const firstLine = lines[0];
+	const rest = lines
+		.slice(1)
+		.map(line => (line.length > 0 ? `    ${line}` : ''))
+		.join('\n');
+	return rest ? `[^${label}]: ${firstLine}\n${rest}` : `[^${label}]: ${firstLine}`;
+}
+
+export function applyHighlightFootnotes(markdown: string, footnotes: string[]): string {
+	if (!footnotes.length) return markdown;
+
+	const labelByIndex = new Map<number, string>();
+	const orderedDefs: string[] = [];
+	let nextNumber = 1;
+
+	const replaced = markdown.replace(FOOTNOTE_TOKEN_REGEX, (_match, rawIdx: string) => {
+		const idx = Number(rawIdx);
+		const note = footnotes[idx];
+		if (!note) return '';
+		let label = labelByIndex.get(idx);
+		if (!label) {
+			while (markdown.includes(`[^note-${nextNumber}]`)) {
+				nextNumber++;
+			}
+			label = `note-${nextNumber++}`;
+			labelByIndex.set(idx, label);
+			orderedDefs.push(formatFootnoteDefinition(label, note));
+		}
+		return `[^${label}]`;
+	});
+
+	if (!orderedDefs.length) return replaced;
+	return `${replaced.trimEnd()}\n\n${orderedDefs.join('\n\n')}`;
+}
+
+function collectNotesByGroup(highlights: AnyHighlightData[]): Map<string, string> {
+	const notesByGroup = new Map<string, string[]>();
+	for (const h of highlights) {
+		const key = h.groupId ?? h.id;
+		const cleaned = (h.notes ?? []).map(n => n.trim()).filter(Boolean);
+		if (cleaned.length > 0) {
+			const existing = notesByGroup.get(key);
+			if (existing) existing.push(...cleaned);
+			else notesByGroup.set(key, [...cleaned]);
+		}
+	}
+	const result = new Map<string, string>();
+	for (const [key, notes] of notesByGroup) {
+		result.set(key, notes.join('\n\n'));
+	}
+	return result;
+}
+
+export function processHighlights(
+	content: string,
+	highlights: AnyHighlightData[],
+	footnotes?: string[],
+): string {
 	// First check if highlighter is enabled and we have highlights
 	if (!generalSettings.highlighterEnabled || !highlights?.length) {
 		return content;
@@ -212,8 +284,20 @@ export function processHighlights(content: string, highlights: AnyHighlightData[
 		return content;
 	}
 
+	const notesByGroup = footnotes ? collectNotesByGroup(highlights) : null;
+
 	if (generalSettings.highlightBehavior === 'replace-content') {
-		return highlights.map(highlight => highlight.content).join('');
+		if (!notesByGroup || notesByGroup.size === 0) {
+			return highlights.map(highlight => highlight.content).join('');
+		}
+		return groupHighlights(highlights).map(group => {
+			const groupKey = group[0].groupId ?? group[0].id;
+			const html = group.map(h => h.content).join('');
+			const note = notesByGroup.get(groupKey);
+			if (!note || !footnotes) return html;
+			const idx = footnotes.push(note) - 1;
+			return `${html}${FOOTNOTE_TOKEN_PREFIX}${idx}${FOOTNOTE_TOKEN_SUFFIX}`;
+		}).join('');
 	}
 
 	if (generalSettings.highlightBehavior === 'highlight-inline') {
@@ -226,8 +310,24 @@ export function processHighlights(content: string, highlights: AnyHighlightData[
 		const textHighlights = filterAndSortHighlights(highlights);
 		debugLog('Highlights', 'Processing highlights:', textHighlights.length);
 
+		const lastMarkByGroup = new Map<string, HTMLElement>();
 		for (const highlight of textHighlights) {
-			processHighlight(highlight, tempDiv as HTMLDivElement);
+			const mark = processHighlight(highlight, tempDiv as HTMLDivElement);
+			if (mark && notesByGroup) {
+				const groupKey = highlight.groupId ?? highlight.id;
+				if (notesByGroup.has(groupKey)) {
+					lastMarkByGroup.set(groupKey, mark);
+				}
+			}
+		}
+
+		if (notesByGroup && footnotes) {
+			for (const [groupKey, mark] of lastMarkByGroup) {
+				const note = notesByGroup.get(groupKey);
+				if (!note) continue;
+				const idx = footnotes.push(note) - 1;
+				mark.after(doc.createTextNode(`${FOOTNOTE_TOKEN_PREFIX}${idx}${FOOTNOTE_TOKEN_SUFFIX}`));
+			}
 		}
 
 		// Serialize back to HTML
@@ -272,19 +372,20 @@ function filterAndSortHighlights(highlights: AnyHighlightData[]): (TextHighlight
 		});
 }
 
-function processHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement) {
+function processHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement): HTMLElement | null {
 	try {
 		if (highlight.xpath) {
-			processXPathHighlight(highlight, tempDiv);
+			return processXPathHighlight(highlight, tempDiv);
 		} else {
-			processContentBasedHighlight(highlight, tempDiv);
+			return processContentBasedHighlight(highlight, tempDiv);
 		}
 	} catch (error) {
 		debugLog('Highlights', 'Error processing highlight:', error);
+		return null;
 	}
 }
 
-function processXPathHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement) {
+function processXPathHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement): HTMLElement | null {
 	const element = document.evaluate(
 		highlight.xpath,
 		tempDiv,
@@ -294,22 +395,33 @@ function processXPathHighlight(highlight: TextHighlightData | ElementHighlightDa
 	).singleNodeValue as Element;
 
 	if (element) {
+		const expected = normalizeText(highlight.content);
 		if (highlight.type === 'element') {
-			wrapElementWithMark(element);
+			const actual = (element.textContent || '').replace(/\s+/g, ' ').trim();
+			if (!expected || actual === expected) {
+				return wrapElementWithMark(element);
+			}
 		} else {
-			wrapTextWithMark(element, highlight as TextHighlightData);
+			const textHighlight = highlight as TextHighlightData;
+			const actualSlice = (element.textContent || '')
+				.slice(textHighlight.startOffset, textHighlight.endOffset)
+				.replace(/\s+/g, ' ')
+				.trim();
+			if (!expected || actualSlice === expected) {
+				const mark = wrapTextWithMark(element, textHighlight);
+				if (mark) return mark;
+			}
 		}
-		return;
 	}
 
 	// Xpath didn't resolve (common when the highlight was created in a
 	// different mode — reader vs live — with a different DOM structure).
 	// Fall back to finding the highlight's text in the article content.
 	debugLog('Highlights', 'Xpath not found, falling back to text search:', highlight.xpath);
-	processContentBasedHighlight(highlight, tempDiv);
+	return processContentBasedHighlight(highlight, tempDiv);
 }
 
-function processContentBasedHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement) {
+function processContentBasedHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement): HTMLElement | null {
 	const parser = new DOMParser();
 	const doc = parser.parseFromString(highlight.content, 'text/html');
 	const contentDiv = doc.body;
@@ -338,8 +450,7 @@ function processContentBasedHighlight(highlight: TextHighlightData | ElementHigh
 
 	const paragraphs = Array.from(contentDiv.querySelectorAll('p'));
 	if (paragraphs.length) {
-		processContentParagraphs(paragraphs, tempDiv);
-		return;
+		return processContentParagraphs(paragraphs, tempDiv);
 	}
 
 	// For non-paragraph blocks (td, li, blockquote, etc.), match by
@@ -353,25 +464,24 @@ function processContentBasedHighlight(highlight: TextHighlightData | ElementHigh
 		for (const candidate of candidates) {
 			const candidateText = (candidate.textContent || '').replace(/\s+/g, ' ').trim();
 			if (candidateText === searchText) {
-				wrapElementWithMark(candidate);
-				return;
+				return wrapElementWithMark(candidate);
 			}
 			if (candidateText.includes(searchText)) {
-				processInlineContent(searchText, candidate as HTMLElement);
-				return;
+				return processInlineContent(searchText, candidate as HTMLElement, true);
 			}
 		}
 	}
 
-	processInlineContent(innerContent, tempDiv);
+	return processInlineContent(innerContent, tempDiv);
 }
 
-function processContentParagraphs(sourceParagraphs: Element[], tempDiv: HTMLDivElement) {
+function processContentParagraphs(sourceParagraphs: Element[], tempDiv: HTMLDivElement): HTMLElement | null {
 	// Strip each target paragraph's text once, reused across every source
 	// paragraph and both the exact and substring passes below.
 	const targets = Array.from(tempDiv.querySelectorAll('p'))
 		.map(p => ({ el: p, text: stripHtml(p.outerHTML).trim() }));
 
+	let lastMark: HTMLElement | null = null;
 	sourceParagraphs.forEach(sourceParagraph => {
 		const sourceText = stripHtml(sourceParagraph.outerHTML).trim();
 		if (!sourceText) return;
@@ -381,7 +491,7 @@ function processContentParagraphs(sourceParagraphs: Element[], tempDiv: HTMLDivE
 		const exact = targets.find(t => t.text === sourceText);
 		if (exact) {
 			debugLog('Highlights', 'Found matching paragraph:', exact.el.outerHTML);
-			wrapElementWithMark(exact.el);
+			lastMark = wrapElementWithMark(exact.el);
 			return;
 		}
 
@@ -391,9 +501,11 @@ function processContentParagraphs(sourceParagraphs: Element[], tempDiv: HTMLDivE
 		const container = targets.find(t => t.text.includes(sourceText));
 		if (container) {
 			debugLog('Highlights', 'Found containing paragraph for partial highlight:', container.el.outerHTML);
-			processInlineContent(sourceParagraph.outerHTML, container.el, true);
+			const mark = processInlineContent(sourceParagraph.outerHTML, container.el, true);
+			if (mark) lastMark = mark;
 		}
 	});
+	return lastMark;
 }
 
 // Locate the text node + offset for a character position within `root`'s
@@ -415,28 +527,28 @@ function findTextNodeAtOffset(root: Node, offset: number): { node: Node; index: 
 // mid-sentence), so it uses extractContents() — surroundContents() throws when
 // a range crosses element boundaries. Callers pass a scoped element in that
 // case; the whole-body fallback stays single-node so a range can't span blocks.
-function processInlineContent(content: string, root: HTMLElement, spanInline = false) {
+function processInlineContent(content: string, root: HTMLElement, spanInline = false): HTMLElement | null {
 	const searchText = stripHtml(content).trim();
-	if (!searchText) return;
+	if (!searchText) return null;
 	debugLog('Highlights', 'Searching for text:', searchText);
 
 	if (spanInline) {
 		const index = (root.textContent || '').indexOf(searchText);
-		if (index === -1) return;
+		if (index === -1) return null;
 		const start = findTextNodeAtOffset(root, index);
 		const end = findTextNodeAtOffset(root, index + searchText.length);
-		if (!start || !end) return;
+		if (!start || !end) return null;
 
 		const range = document.createRange();
 		range.setStart(start.node, start.index);
 		range.setEnd(end.node, end.index);
-		if (range.collapsed) return;
+		if (range.collapsed) return null;
 
 		const mark = document.createElement('mark');
 		mark.appendChild(range.extractContents());
 		range.insertNode(mark);
 		debugLog('Highlights', 'Created mark element:', mark.outerHTML);
-		return;
+		return mark;
 	}
 
 	// Single text node match: safe for a whole-body search since the range
@@ -454,6 +566,7 @@ function processInlineContent(content: string, root: HTMLElement, spanInline = f
 		const mark = document.createElement('mark');
 		range.surroundContents(mark);
 		debugLog('Highlights', 'Created mark element:', mark.outerHTML);
-		return;
+		return mark;
 	}
+	return null;
 }

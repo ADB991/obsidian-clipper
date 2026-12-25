@@ -8,6 +8,7 @@ import {
 	handleTouchMove,
 	syncHoverListener,
 	markHighlightJustCreated,
+	showHighlightToolbarForId,
 } from './highlighter-overlays';
 import { detectBrowser, addBrowserClassToHtml } from './browser-detection';
 import dayjs from 'dayjs';
@@ -89,6 +90,9 @@ export interface HighlighterAPI {
 	invalidateHighlightCache: typeof invalidateHighlightCache;
 	repositionHighlights: typeof repositionHighlights;
 	getHighlights: typeof getHighlights;
+	getHighlightData: typeof getHighlightData;
+	getHighlightNotes: typeof getHighlightNotes;
+	setHighlightNotes: typeof setHighlightNotes;
 	setPageUrl: typeof setPageUrl;
 	setPageTitle: typeof setPageTitle;
 	updatePageDomainSettings: typeof updatePageDomainSettings;
@@ -551,13 +555,16 @@ function enableLinkClicks() {
 // by click — those go through selection → TextHighlightData instead.
 export function highlightElement(element: Element, notes?: string[]) {
 	if (!BLOCK_HIGHLIGHT_TAGS.has(element.tagName.toUpperCase())) return;
+	const newId = Date.now().toString();
 	addHighlight({
 		xpath: getElementXPath(element),
 		content: element.outerHTML,
 		type: 'element',
-		id: Date.now().toString(),
+		id: newId,
 	}, notes);
 	markHighlightJustCreated();
+	const created = highlights.find(h => h.id === newId) ?? highlights[highlights.length - 1];
+	if (created) showHighlightToolbarForId(created.id);
 }
 
 // Handle text selection for highlighting
@@ -572,6 +579,7 @@ export function handleTextSelection(selection: Selection, notes?: string[]) {
 
 		const batchGroupId = newHighlightDatas.length > 1 ? newHighlightDatas[0].groupId : undefined;
 		let absorbedIntoGroupId: string | undefined;
+		let focusHighlightId: string | undefined = newHighlightDatas[0].id;
 
 		for (const highlightData of newHighlightDatas) {
 			const beforeCount = currentBatchHighlights.length;
@@ -603,6 +611,12 @@ export function handleTextSelection(selection: Selection, notes?: string[]) {
 		sortHighlights();
 		commitHighlightChanges();
 		markHighlightJustCreated();
+
+		const target = highlights.find(h => h.id === focusHighlightId)
+			?? (absorbedIntoGroupId ? highlights.find(h => h.groupId === absorbedIntoGroupId) : undefined)
+			?? (batchGroupId ? highlights.find(h => h.groupId === batchGroupId) : undefined)
+			?? highlights.find(h => h.xpath === newHighlightDatas[0].xpath);
+		if (target) showHighlightToolbarForId(target.id);
 	}
 	selection.removeAllRanges();
 }
@@ -1093,6 +1107,60 @@ export function getHighlights(): string[] {
 	return highlights.map(h => h.content);
 }
 
+export function getHighlightData(): AnyHighlightData[] {
+	return highlights.map(h => ({
+		...h,
+		...(h.notes ? { notes: [...h.notes] } : {}),
+	}));
+}
+
+export function getHighlightNotes(id: string): string[] {
+	const target = highlights.find(h => h.id === id);
+	if (!target) return [];
+	if (target.groupId) {
+		return highlights
+			.filter(h => h.groupId === target.groupId)
+			.flatMap(h => h.notes ?? [])
+			.map(n => n.trim())
+			.filter(Boolean);
+	}
+	return (target.notes ?? []).map(n => n.trim()).filter(Boolean);
+}
+
+export function setHighlightNotes(id: string, notes: string[]): void {
+	const target = highlights.find(h => h.id === id);
+	if (!target) return;
+
+	const cleaned = notes.map(n => n.trim()).filter(Boolean);
+	const oldHighlights = getHighlightData();
+
+	if (target.groupId) {
+		let assigned = false;
+		highlights = highlights.map(h => {
+			if (h.groupId !== target.groupId) return h;
+			if (!assigned) {
+				assigned = true;
+				if (cleaned.length > 0) return { ...h, notes: cleaned };
+				const { notes: _removed, ...rest } = h;
+				return rest;
+			}
+			const { notes: _removed, ...rest } = h;
+			return rest;
+		});
+	} else {
+		highlights = highlights.map(h => {
+			if (h.id !== id) return h;
+			if (cleaned.length > 0) return { ...h, notes: cleaned };
+			const { notes: _removed, ...rest } = h;
+			return rest;
+		});
+	}
+
+	bumpHighlightsVersion();
+	addToHistory('add', oldHighlights, getHighlightData());
+	commitHighlightChanges();
+}
+
 // Group highlights that share a groupId (produced by a single multi-block
 // selection) so export/display treats them as one logical highlight. Ungrouped
 // highlights pass through as single-element arrays. Order is preserved.
@@ -1328,6 +1396,10 @@ export function updateHighlighterMenu() {
 }
 
 function handleKeyDown(event: KeyboardEvent) {
+	const target = event.target as HTMLElement | null;
+	if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.closest('.obsidian-highlight-note-popover'))) {
+		return;
+	}
 	if (event.key === 'Escape' && document.body.classList.contains('obsidian-highlighter-active')) {
 		exitHighlighterMode();
 	} else if ((event.metaKey || event.ctrlKey) && event.key === 'z') {

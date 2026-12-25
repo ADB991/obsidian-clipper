@@ -10,6 +10,8 @@ import {
 	saveHighlights,
 	updateHighlights,
 	updateHighlighterMenu,
+	getHighlightNotes,
+	setHighlightNotes,
 } from './highlighter';
 import { throttle } from './throttle';
 import { getElementByXPath, isDarkColor, setElementHTML } from './dom-utils';
@@ -21,7 +23,7 @@ let touchStartY: number = 0;
 let isTouchMoved: boolean = false;
 
 const IGNORED_BOUNDARY_SELECTOR =
-	'.obsidian-highlighter-menu, .obsidian-reader-settings, .transcript-segment > strong, .obsidian-highlight-delete, .obsidian-selection-action';
+	'.obsidian-highlighter-menu, .obsidian-reader-settings, .transcript-segment > strong, .obsidian-highlight-delete, .obsidian-highlight-toolbar, .obsidian-highlight-note-popover, .obsidian-selection-action';
 
 // --- Custom Highlight API (for type: 'text' highlights) ---
 //
@@ -34,6 +36,7 @@ const IGNORED_BOUNDARY_SELECTOR =
 // If unavailable the renderer silently no-ops.
 
 const USER_HIGHLIGHT_NAME = 'obsidian-highlight';
+const USER_ANNOTATED_HIGHLIGHT_NAME = 'obsidian-highlight-note';
 // Priority below transcript-playback (default 0) so audio playback highlights
 // paint on top inside transcripts.
 const USER_HIGHLIGHT_PRIORITY = -1;
@@ -49,6 +52,7 @@ interface HighlightInstance {
 }
 
 let userHighlight: HighlightInstance | null = null;
+let userAnnotatedHighlight: HighlightInstance | null = null;
 // Map of highlight id → list of Ranges. One stored highlight may produce
 // multiple ranges in edge cases (future-proofing); today it's always one.
 const textHighlightRanges = new Map<string, Range[]>();
@@ -74,6 +78,17 @@ function ensureUserHighlight(): HighlightInstance | null {
 	userHighlight.priority = USER_HIGHLIGHT_PRIORITY;
 	registry.set(USER_HIGHLIGHT_NAME, userHighlight);
 	return userHighlight;
+}
+
+function ensureUserAnnotatedHighlight(): HighlightInstance | null {
+	if (userAnnotatedHighlight) return userAnnotatedHighlight;
+	const registry = getHighlightRegistry();
+	const HighlightCtor = (window as unknown as { Highlight?: new () => HighlightInstance }).Highlight;
+	if (!registry || !HighlightCtor) return null;
+	userAnnotatedHighlight = new HighlightCtor();
+	userAnnotatedHighlight.priority = USER_HIGHLIGHT_PRIORITY;
+	registry.set(USER_ANNOTATED_HIGHLIGHT_NAME, userAnnotatedHighlight);
+	return userAnnotatedHighlight;
 }
 
 // Locate the text node containing a given character offset within an element.
@@ -115,6 +130,7 @@ type RenderableTextHighlight = {
 	endOffset: number;
 	content?: string;
 	textQuote?: TextQuoteAnchor;
+	notes?: string[];
 };
 
 export function renderTextHighlight(highlight: RenderableTextHighlight): void {
@@ -133,7 +149,10 @@ export function renderTextHighlight(highlight: RenderableTextHighlight): void {
 	}
 
 	if (!range) return;
-	hl.add(range);
+	const hasNote = (highlight.notes?.some(n => n.trim().length > 0) ?? false)
+		|| getHighlightNotes(highlight.id).length > 0;
+	const targetHl = hasNote ? (ensureUserAnnotatedHighlight() ?? hl) : hl;
+	targetHl.add(range);
 	const existing = textHighlightRanges.get(highlight.id);
 	if (existing) existing.push(range);
 	else textHighlightRanges.set(highlight.id, [range]);
@@ -359,6 +378,7 @@ function domPositionForNormalizedOffset(index: NormalizedTextIndex, offset: numb
 
 export function clearTextHighlights(): void {
 	userHighlight?.clear();
+	userAnnotatedHighlight?.clear();
 	textHighlightRanges.clear();
 	normalizedTextIndexCache = null;
 	normalizedTextIndexRoot = null;
@@ -397,72 +417,273 @@ function findTextHighlightAtPoint(x: number, y: number): string | null {
 	return null;
 }
 
-// --- Floating remove button ---
+// --- Floating highlight toolbar & note popover ---
 //
-// Shown on click/tap on any highlight, or on Alt+hover (desktop shortcut).
-// Positioned center-top above the highlight's bounding box.
+// Shown on click/tap on any highlight, right after creating a highlight,
+// or on Alt+hover (desktop shortcut). Positioned center-top above the
+// highlight's bounding box.
 
-let highlightDeleteButton: HTMLButtonElement | null = null;
-let currentDeleteTargetId: string | null = null;
+let highlightToolbar: HTMLDivElement | null = null;
+let highlightNoteButton: HTMLButtonElement | null = null;
+let highlightNotePreview: HTMLButtonElement | null = null;
+let highlightNotePopover: HTMLDivElement | null = null;
+let highlightNoteTextarea: HTMLTextAreaElement | null = null;
+let currentTargetId: string | null = null;
+let currentAnchor: { centerX: number; top: number; bottom: number } | null = null;
+let initialNoteValue = '';
 let deleteButtonShownViaAlt = false;
 
-function ensureHighlightDeleteButton(): HTMLButtonElement {
-	if (highlightDeleteButton) return highlightDeleteButton;
-	const btn = document.createElement('button');
-	btn.type = 'button';
-	btn.className = 'obsidian-highlight-delete';
-	btn.setAttribute('aria-label', getMessage('remove'));
-	setElementHTML(btn, `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg><span>${getMessage('remove')}</span>`);
-	btn.style.display = 'none';
-	btn.addEventListener('mousedown', e => e.stopPropagation());
-	btn.addEventListener('click', (e) => {
+function ensureHighlightToolbar(): HTMLDivElement {
+	if (highlightToolbar) return highlightToolbar;
+	const bar = document.createElement('div');
+	bar.className = 'obsidian-highlight-toolbar';
+	bar.style.display = 'none';
+	bar.addEventListener('mousedown', e => e.stopPropagation());
+
+	const preview = document.createElement('button');
+	preview.type = 'button';
+	preview.className = 'obsidian-highlight-note-preview';
+	preview.style.display = 'none';
+	preview.addEventListener('click', (e) => {
 		e.stopPropagation();
 		e.preventDefault();
-		if (currentDeleteTargetId) {
-			void deleteHighlightById(currentDeleteTargetId);
+		if (currentTargetId) openNotePopover(currentTargetId);
+	});
+
+	const actionsRow = document.createElement('div');
+	actionsRow.className = 'obsidian-highlight-toolbar-actions';
+
+	const noteBtn = document.createElement('button');
+	noteBtn.type = 'button';
+	noteBtn.className = 'obsidian-highlight-note-btn';
+	noteBtn.setAttribute('aria-label', 'Add note');
+	setElementHTML(noteBtn, `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span class="obsidian-highlight-note-label">Note</span>`);
+	noteBtn.addEventListener('click', (e) => {
+		e.stopPropagation();
+		e.preventDefault();
+		if (currentTargetId) openNotePopover(currentTargetId);
+	});
+
+	const removeBtn = document.createElement('button');
+	removeBtn.type = 'button';
+	removeBtn.className = 'obsidian-highlight-delete';
+	removeBtn.setAttribute('aria-label', getMessage('remove'));
+	setElementHTML(removeBtn, `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg><span>${getMessage('remove')}</span>`);
+	removeBtn.addEventListener('click', (e) => {
+		e.stopPropagation();
+		e.preventDefault();
+		if (currentTargetId) {
+			void deleteHighlightById(currentTargetId);
 		}
 	});
-	document.body.appendChild(btn);
-	highlightDeleteButton = btn;
-	return btn;
+
+	actionsRow.appendChild(noteBtn);
+	actionsRow.appendChild(removeBtn);
+	bar.appendChild(preview);
+	bar.appendChild(actionsRow);
+	document.body.appendChild(bar);
+
+	highlightToolbar = bar;
+	highlightNoteButton = noteBtn;
+	highlightNotePreview = preview;
+	return bar;
 }
 
-function showHighlightDeleteButtonForText(id: string): void {
+function ensureNotePopover(): HTMLDivElement {
+	if (highlightNotePopover) return highlightNotePopover;
+	const popover = document.createElement('div');
+	popover.className = 'obsidian-highlight-note-popover';
+	popover.style.display = 'none';
+	popover.addEventListener('mousedown', e => e.stopPropagation());
+	popover.addEventListener('mouseup', e => e.stopPropagation());
+	popover.addEventListener('click', e => e.stopPropagation());
+
+	const textarea = document.createElement('textarea');
+	textarea.className = 'obsidian-highlight-note-input';
+	textarea.placeholder = 'Add a note...';
+	textarea.rows = 3;
+	textarea.addEventListener('keydown', (e) => {
+		e.stopPropagation();
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			closeNotePopover(false);
+		} else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+			e.preventDefault();
+			closeNotePopover(true);
+		}
+	});
+
+	const footer = document.createElement('div');
+	footer.className = 'obsidian-highlight-note-footer';
+
+	const hint = document.createElement('span');
+	hint.className = 'obsidian-highlight-note-hint';
+	hint.textContent = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent) ? '⌘↵ to save' : 'Ctrl+↵ to save';
+
+	const buttons = document.createElement('div');
+	buttons.className = 'obsidian-highlight-note-buttons';
+
+	const cancelBtn = document.createElement('button');
+	cancelBtn.type = 'button';
+	cancelBtn.className = 'obsidian-highlight-note-cancel';
+	cancelBtn.textContent = getMessage('cancel') || 'Cancel';
+	cancelBtn.addEventListener('click', (e) => {
+		e.stopPropagation();
+		e.preventDefault();
+		closeNotePopover(false);
+	});
+
+	const saveBtn = document.createElement('button');
+	saveBtn.type = 'button';
+	saveBtn.className = 'obsidian-highlight-note-save';
+	saveBtn.textContent = getMessage('save') || 'Save';
+	saveBtn.addEventListener('click', (e) => {
+		e.stopPropagation();
+		e.preventDefault();
+		closeNotePopover(true);
+	});
+
+	buttons.appendChild(cancelBtn);
+	buttons.appendChild(saveBtn);
+	footer.appendChild(hint);
+	footer.appendChild(buttons);
+	popover.appendChild(textarea);
+	popover.appendChild(footer);
+	document.body.appendChild(popover);
+
+	highlightNotePopover = popover;
+	highlightNoteTextarea = textarea;
+	return popover;
+}
+
+function isNotePopoverOpen(): boolean {
+	return !!highlightNotePopover && highlightNotePopover.style.display !== 'none';
+}
+
+function openNotePopover(id: string): void {
+	const popover = ensureNotePopover();
+	const textarea = highlightNoteTextarea!;
+	const existingNotes = getHighlightNotes(id);
+	initialNoteValue = existingNotes.join('\n\n');
+	textarea.value = initialNoteValue;
+	currentTargetId = id;
+
+	if (highlightToolbar) highlightToolbar.style.display = 'none';
+	popover.style.display = 'flex';
+
+	const anchor = currentAnchor;
+	const popWidth = popover.offsetWidth || 280;
+	const popHeight = popover.offsetHeight || 130;
+	const centerX = anchor ? anchor.centerX : window.innerWidth / 2;
+	const idealLeft = centerX - popWidth / 2;
+	const clampedLeft = Math.max(8, Math.min(idealLeft, window.innerWidth - popWidth - 8));
+
+	let topPos: number;
+	if (anchor && anchor.top - popHeight - 8 >= 8) {
+		topPos = anchor.top + window.scrollY - popHeight - 8;
+	} else if (anchor) {
+		topPos = anchor.bottom + window.scrollY + 8;
+	} else {
+		topPos = window.scrollY + 60;
+	}
+
+	popover.style.left = `${clampedLeft + window.scrollX}px`;
+	popover.style.top = `${topPos}px`;
+
+	textarea.focus();
+	textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+}
+
+function closeNotePopover(save: boolean): void {
+	if (!isNotePopoverOpen()) return;
+	const targetId = currentTargetId;
+	const nextValue = highlightNoteTextarea?.value.trim() ?? '';
+	if (highlightNotePopover) highlightNotePopover.style.display = 'none';
+	currentTargetId = null;
+	currentAnchor = null;
+
+	if (save && targetId && nextValue !== initialNoteValue.trim()) {
+		setHighlightNotes(targetId, nextValue ? [nextValue] : []);
+	}
+}
+
+function getTextHighlightAnchor(id: string): { centerX: number; top: number; bottom: number } | null {
 	const ranges = textHighlightRanges.get(id);
-	if (!ranges || ranges.length === 0) return;
+	if (!ranges || ranges.length === 0) return null;
 	const rects = ranges[0].getClientRects();
-	if (rects.length === 0) return;
-	// Compute bounding box across all line rects for center-top positioning.
-	let left = Infinity, right = -Infinity, top = Infinity;
+	if (rects.length === 0) return null;
+	let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
 	for (let i = 0; i < rects.length; i++) {
 		if (rects[i].left < left) left = rects[i].left;
 		if (rects[i].right > right) right = rects[i].right;
 		if (rects[i].top < top) top = rects[i].top;
+		if (rects[i].bottom > bottom) bottom = rects[i].bottom;
 	}
-	positionDeleteButton(id, (left + right) / 2, top);
+	return { centerX: (left + right) / 2, top, bottom };
+}
+
+function showHighlightDeleteButtonForText(id: string): void {
+	const anchor = getTextHighlightAnchor(id);
+	if (!anchor) return;
+	positionDeleteButton(id, anchor.centerX, anchor.top, anchor.bottom);
 }
 
 function showHighlightDeleteButtonForOverlay(overlay: HTMLElement): void {
 	const id = overlay.dataset.highlightId;
 	if (!id) return;
 	const rect = overlay.getBoundingClientRect();
-	positionDeleteButton(id, (rect.left + rect.right) / 2, rect.top);
+	positionDeleteButton(id, (rect.left + rect.right) / 2, rect.top, rect.bottom);
 }
 
-function positionDeleteButton(id: string, centerX: number, top: number): void {
-	const btn = ensureHighlightDeleteButton();
-	currentDeleteTargetId = id;
-	btn.style.display = 'flex';
-	const btnWidth = btn.offsetWidth || 80;
-	const idealLeft = centerX - btnWidth / 2;
-	const clampedLeft = Math.max(4, Math.min(idealLeft, window.innerWidth - btnWidth - 4));
-	btn.style.left = `${clampedLeft + window.scrollX}px`;
-	btn.style.top = `${top + window.scrollY - 28}px`;
+export function showHighlightToolbarForId(id: string): void {
+	const textAnchor = getTextHighlightAnchor(id);
+	if (textAnchor) {
+		positionDeleteButton(id, textAnchor.centerX, textAnchor.top, textAnchor.bottom);
+		return;
+	}
+	const overlay = document.querySelector<HTMLElement>(`.obsidian-highlight-overlay[data-highlight-id="${id}"]`);
+	if (overlay) {
+		showHighlightDeleteButtonForOverlay(overlay);
+	}
+}
+
+function positionDeleteButton(id: string, centerX: number, top: number, bottom = top + 20): void {
+	if (isNotePopoverOpen()) closeNotePopover(true);
+	const bar = ensureHighlightToolbar();
+	currentTargetId = id;
+	currentAnchor = { centerX, top, bottom };
+
+	const existingNotes = getHighlightNotes(id);
+	const hasNote = existingNotes.length > 0;
+	if (highlightNoteButton) {
+		highlightNoteButton.classList.toggle('has-note', hasNote);
+		const label = highlightNoteButton.querySelector('.obsidian-highlight-note-label');
+		if (label) label.textContent = hasNote ? 'Edit note' : 'Note';
+	}
+	if (highlightNotePreview) {
+		if (hasNote) {
+			highlightNotePreview.textContent = existingNotes.join(' · ');
+			highlightNotePreview.style.display = 'block';
+		} else {
+			highlightNotePreview.style.display = 'none';
+		}
+	}
+
+	bar.style.display = 'flex';
+	const barWidth = bar.offsetWidth || 140;
+	const barHeight = bar.offsetHeight || 28;
+	const idealLeft = centerX - barWidth / 2;
+	const clampedLeft = Math.max(4, Math.min(idealLeft, window.innerWidth - barWidth - 4));
+	bar.style.left = `${clampedLeft + window.scrollX}px`;
+	const aboveTop = top + window.scrollY - barHeight - 6;
+	bar.style.top = `${top - barHeight - 6 >= 4 ? aboveTop : bottom + window.scrollY + 6}px`;
 }
 
 export function hideHighlightDeleteButton(): void {
-	if (highlightDeleteButton) highlightDeleteButton.style.display = 'none';
-	currentDeleteTargetId = null;
+	if (highlightToolbar) highlightToolbar.style.display = 'none';
+	if (highlightNotePopover) highlightNotePopover.style.display = 'none';
+	currentTargetId = null;
+	currentAnchor = null;
 }
 
 async function deleteHighlightById(id: string): Promise<void> {
@@ -505,11 +726,17 @@ export function markHighlightJustCreated(): void {
 function handleHighlightClick(event: MouseEvent) {
 	const target = event.target as Element | null;
 
-	// Clicking the remove button, selection button, or a link — let native behavior run.
-	if (target?.closest('.obsidian-highlight-delete, .obsidian-selection-action, a[href]')) return;
+	// Clicking the toolbar, note popover, selection button, or a link — let native behavior run.
+	if (target?.closest('.obsidian-highlight-toolbar, .obsidian-highlight-note-popover, .obsidian-highlight-delete, .obsidian-selection-action, a[href]')) return;
 
-	// Don't show the remove button immediately after creating a highlight —
-	// the click that ends a drag-selection shouldn't also surface "Remove".
+	// If the note editor is open and the user clicked outside it, save any edits and close.
+	if (isNotePopoverOpen()) {
+		closeNotePopover(true);
+		return;
+	}
+
+	// Don't re-toggle immediately after creating a highlight — the trailing click
+	// from drag-selection shouldn't dismiss the freshly shown toolbar.
 	if (Date.now() - lastHighlightCreatedAt < 300) return;
 
 	const { clientX, clientY } = event;
@@ -546,6 +773,10 @@ export function handleMouseUp(event: MouseEvent | TouchEvent) {
 		target = document.elementFromPoint(touch.clientX, touch.clientY) as Element;
 	}
 
+	// Toolbar / note popover / selection action button — let their own handlers run
+	// (including text selection inside the note textarea).
+	if (target?.closest('.obsidian-highlight-toolbar, .obsidian-highlight-note-popover, .obsidian-highlight-delete, .obsidian-selection-action')) return;
+
 	const selection = window.getSelection();
 	if (selection && !selection.isCollapsed) {
 		// When the user drags past the left/right edge of the content area,
@@ -567,9 +798,6 @@ export function handleMouseUp(event: MouseEvent | TouchEvent) {
 		handleTextSelection(selection);
 		return;
 	}
-
-	// Delete button / selection action button — let their own handlers run.
-	if (target.closest('.obsidian-highlight-delete, .obsidian-selection-action')) return;
 
 	// Block-level one-click highlight (figure, img, table, pre, picture).
 	const block = findBlockToHighlight(target);
@@ -687,9 +915,9 @@ function handleHighlightHover(event: MouseEvent) {
 		const cursor = onHighlight ? 'pointer' : '';
 		if (cursor !== lastCursor) { document.body.style.cursor = cursor; lastCursor = cursor; }
 
-		const onButton = !!target?.closest('.obsidian-highlight-delete');
+		const onButton = !!target?.closest('.obsidian-highlight-toolbar, .obsidian-highlight-delete');
 
-		if (altKey && (onHighlight || onButton)) {
+		if (altKey && (onHighlight || onButton) && !isNotePopoverOpen()) {
 			if (textId) showHighlightDeleteButtonForText(textId);
 			else if (overlay) showHighlightDeleteButtonForOverlay(overlay);
 			deleteButtonShownViaAlt = true;
