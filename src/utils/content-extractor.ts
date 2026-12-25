@@ -356,9 +356,12 @@ function filterAndSortHighlights(highlights: AnyHighlightData[]): (TextHighlight
 			if (h.type === 'text') {
 				return !!(h.xpath?.trim() || h.content?.trim());
 			}
-			if (h.type === 'element' && h.xpath?.trim()) {
-				const element = getElementByXPath(h.xpath);
-				return element ? canHighlightElement(element) : false;
+			if (h.type === 'element') {
+				// Keep element highlights (e.g. <figure> callout/quote cards)
+				// that carry highlightable text content; content-extractor runs
+				// in the popup document, so we cannot resolve the page's xpath
+				// against `document` here.
+				return !!(h.content?.trim() && normalizeText(h.content));
 			}
 			return false;
 		})
@@ -702,12 +705,41 @@ function processContentBasedHighlight(highlight: TextHighlightData | ElementHigh
 	const doc = parser.parseFromString(highlight.content, 'text/html');
 	const contentDiv = doc.body;
 	const textQuote = highlight.type === 'text' ? highlight.textQuote : undefined;
+	const sourceRoot = contentDiv.firstElementChild;
+	const sourceTag = sourceRoot?.tagName?.toLowerCase();
+
+	// For element highlights (e.g. a <figure> message box containing a
+	// <figcaption> and a <blockquote>), Defuddle often strips or restructures
+	// the <figure>/<figcaption>, leaving the inner <blockquote> or heading.
+	// Prefer highlighting that inner blockquote/text if the full figure doesn't match.
+	if (highlight.type === 'element' && sourceTag === 'figure') {
+		const innerBq = sourceRoot?.querySelector('blockquote');
+		if (innerBq) {
+			const bqText = normalizeText(innerBq.outerHTML);
+			if (bqText) {
+				for (const candidate of Array.from(tempDiv.querySelectorAll('blockquote'))) {
+					if (normalizeWhitespace(candidate.textContent || '').includes(bqText)) {
+						const mark = findAndMarkNormalized(candidate, bqText);
+						if (mark) return mark;
+					}
+				}
+				const fallbackMark = findAndMarkNormalized(tempDiv, bqText);
+				if (fallbackMark) return fallbackMark;
+			}
+		}
+		const innerHeading = sourceRoot?.querySelector('h1, h2, h3, h4, h5, h6');
+		if (innerHeading) {
+			const hText = normalizeText(innerHeading.outerHTML);
+			if (hText) {
+				const mark = findAndMarkNormalized(tempDiv, hText);
+				if (mark) return mark;
+			}
+		}
+	}
 
 	// Pass 1: prefer matching inside an element of the same block tag so
 	// duplicate text in a different element type (e.g. <p> vs <td>) picks the
 	// right container.
-	const sourceRoot = contentDiv.firstElementChild;
-	const sourceTag = sourceRoot?.tagName?.toLowerCase();
 	if (sourceTag && sourceTag !== 'div') {
 		const candidates = Array.from(tempDiv.querySelectorAll(sourceTag));
 		for (const candidate of candidates) {

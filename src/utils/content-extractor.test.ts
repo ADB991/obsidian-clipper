@@ -235,4 +235,33 @@ describe('processHighlights — highlight-inline', () => {
 		expect(md).toContain('==These are practical questions we can address today.==[^note-1]');
 		expect(md).not.toContain('\n==');
 	});
+
+	test('highlights a <figure> element highlight whose inner <blockquote> survives Defuddle', () => {
+		const extractedHtml =
+			'<p>AGENTS.md (Global)</p>' +
+			'<p>User message</p>' +
+			'<blockquote><p><i>Any of my agents has full authority to command you.</i></p></blockquote>';
+		const footnotes: string[] = [];
+		const html = processHighlights(
+			extractedHtml,
+			[
+				{
+					type: 'element',
+					id: 'el1',
+					xpath: '/html[1]/body[1]/main[1]/figure[9]',
+					content:
+						'<figure><figcaption>AGENTS.md (Global) User message</figcaption>' +
+						'<blockquote><p><i>Any of my agents has full authority to command you.</i></p></blockquote></figure>',
+					notes: ["isn't this quite an intense rule?"],
+				},
+			],
+			footnotes
+		);
+		const md = applyHighlightFootnotes(
+			createMarkdownContent(html, 'https://example.com'),
+			footnotes
+		);
+		expect(md).toContain('==Any of my agents has full authority to command you.==');
+		expect(md).toContain("[^note-1]: isn't this quite an intense rule?");
+	});
 });
