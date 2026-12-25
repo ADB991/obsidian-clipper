@@ -145,4 +145,94 @@ describe('processHighlights — highlight-inline', () => {
 		expect(md).toContain('==Target sentence to highlight.==[^note-1]');
 		expect(md).toContain('[^note-1]: Still attached');
 	});
+
+	test('highlights text inside a blockquote text box with italics, bold, and newlines', () => {
+		const boxHtml =
+			'<blockquote>\n' +
+			'  <p><em>Priority <strong>keep</strong> embracing\n  the process and our natural interests.</em></p>\n' +
+			'</blockquote>';
+		const footnotes: string[] = [];
+		const html = processHighlights(
+			boxHtml,
+			[
+				textHighlight('<blockquote><em>Priority <strong>keep</strong> embracing the process</em></blockquote>', {
+					id: 'h1',
+					notes: ['Great line from the message board'],
+				}),
+			],
+			footnotes
+		);
+		const md = applyHighlightFootnotes(
+			createMarkdownContent(html, 'https://example.com'),
+			footnotes
+		);
+		expect(md).toContain('==');
+		expect(md).toContain('[^note-1]');
+		expect(md).toContain('[^note-1]: Great line from the message board');
+	});
+
+	test('highlights when Defuddle changes a text box wrapper tag (div vs blockquote)', () => {
+		const extractedHtml = '<blockquote><p><em>Wild idea. The UX is a textbook.</em></p></blockquote>';
+		const footnotes: string[] = [];
+		const html = processHighlights(
+			extractedHtml,
+			[
+				textHighlight('<div class="callout">Wild idea. The UX is a textbook.</div>', {
+					id: 'h1',
+					notes: ['Box highlight'],
+				}),
+			],
+			footnotes
+		);
+		const md = applyHighlightFootnotes(
+			createMarkdownContent(html, 'https://example.com'),
+			footnotes
+		);
+		expect(md).toContain('==Wild idea. The UX is a textbook.==');
+		expect(md).toContain('[^note-1]: Box highlight');
+	});
+
+	test('highlights a multi-paragraph blockquote cleanly per paragraph with one footnote at the end', () => {
+		const poemHtml =
+			'<blockquote><p><em>First line of poem</em></p><p><em>Second line of poem</em></p></blockquote>';
+		const footnotes: string[] = [];
+		const html = processHighlights(
+			poemHtml,
+			[
+				textHighlight('<blockquote><p>First line of poem</p><p>Second line of poem</p></blockquote>', {
+					id: 'h1',
+					notes: ['Poem note'],
+				}),
+			],
+			footnotes
+		);
+		const md = applyHighlightFootnotes(
+			createMarkdownContent(html, 'https://example.com'),
+			footnotes
+		);
+		expect(md).toContain('==First line of poem==');
+		expect(md).toContain('==Second line of poem==');
+		expect(md).toContain('[^note-1]: Poem note');
+	});
+
+	test('trims trailing <br> outside <mark> so == closes on the same line', () => {
+		const brHtml = '<p>These are practical questions we can address today.<br></p>';
+		const footnotes: string[] = [];
+		const html = processHighlights(
+			brHtml,
+			[
+				textHighlight('<p>These are practical questions we can address today.</p>', {
+					id: 'h1',
+					notes: ['wow, yes'],
+				}),
+			],
+			footnotes
+		);
+		const md = applyHighlightFootnotes(
+			createMarkdownContent(html, 'https://example.com'),
+			footnotes
+		);
+		expect(md).toContain('==These are practical questions we can address today.==[^note-1]');
+		expect(md).not.toContain('\n==');
+	});
 });

@@ -40,7 +40,9 @@ function stripHtml(html: string): string {
 }
 
 function normalizeText(html: string): string {
-	return stripHtml(html).replace(/\s+/g, ' ').trim();
+	const parser = new DOMParser();
+	const doc = parser.parseFromString(html, 'text/html');
+	return buildNormalizedTextIndex(doc.body).text.trim();
 }
 
 interface ContentResponse {
@@ -399,7 +401,9 @@ function processXPathHighlight(highlight: TextHighlightData | ElementHighlightDa
 		if (highlight.type === 'element') {
 			const actual = (element.textContent || '').replace(/\s+/g, ' ').trim();
 			if (!expected || actual === expected) {
-				return wrapElementWithMark(element);
+				const mark = wrapElementWithMark(element);
+				trimMarkEdges(mark);
+				return mark;
 			}
 		} else {
 			const textHighlight = highlight as TextHighlightData;
@@ -409,7 +413,10 @@ function processXPathHighlight(highlight: TextHighlightData | ElementHighlightDa
 				.trim();
 			if (!expected || actualSlice === expected) {
 				const mark = wrapTextWithMark(element, textHighlight);
-				if (mark) return mark;
+				if (mark) {
+					trimMarkEdges(mark);
+					return mark;
+				}
 			}
 		}
 	}
@@ -421,152 +428,300 @@ function processXPathHighlight(highlight: TextHighlightData | ElementHighlightDa
 	return processContentBasedHighlight(highlight, tempDiv);
 }
 
-function processContentBasedHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement): HTMLElement | null {
-	const parser = new DOMParser();
-	const doc = parser.parseFromString(highlight.content, 'text/html');
-	const contentDiv = doc.body;
-
-	// Serialize the inner content
-	const serializer = new XMLSerializer();
-	let innerContent = '';
-
-	if (contentDiv.children.length === 1 && contentDiv.firstElementChild?.tagName === 'DIV') {
-		Array.from(contentDiv.firstElementChild.childNodes).forEach(node => {
-			if (node.nodeType === Node.ELEMENT_NODE) {
-				innerContent += serializer.serializeToString(node);
-			} else if (node.nodeType === Node.TEXT_NODE) {
-				innerContent += node.textContent;
-			}
-		});
-	} else {
-		Array.from(contentDiv.childNodes).forEach(node => {
-			if (node.nodeType === Node.ELEMENT_NODE) {
-				innerContent += serializer.serializeToString(node);
-			} else if (node.nodeType === Node.TEXT_NODE) {
-				innerContent += node.textContent;
-			}
-		});
-	}
-
-	const paragraphs = Array.from(contentDiv.querySelectorAll('p'));
-	if (paragraphs.length) {
-		return processContentParagraphs(paragraphs, tempDiv);
-	}
-
-	// For non-paragraph blocks (td, li, blockquote, etc.), match by
-	// element type to avoid false positives when the same text appears
-	// in a different element (e.g., "iPhone 16e" in a <p> AND a <td>).
-	const sourceRoot = contentDiv.firstElementChild;
-	const sourceTag = sourceRoot?.tagName?.toLowerCase();
-	if (sourceTag && sourceTag !== 'p') {
-		const searchText = normalizeText(highlight.content);
-		const candidates = Array.from(tempDiv.querySelectorAll(sourceTag));
-		for (const candidate of candidates) {
-			const candidateText = (candidate.textContent || '').replace(/\s+/g, ' ').trim();
-			if (candidateText === searchText) {
-				return wrapElementWithMark(candidate);
-			}
-			if (candidateText.includes(searchText)) {
-				return processInlineContent(searchText, candidate as HTMLElement, true);
-			}
-		}
-	}
-
-	return processInlineContent(innerContent, tempDiv);
+function normalizeWhitespace(text: string): string {
+	return text.replace(/\s+/g, ' ').trim();
 }
 
-function processContentParagraphs(sourceParagraphs: Element[], tempDiv: HTMLDivElement): HTMLElement | null {
-	// Strip each target paragraph's text once, reused across every source
-	// paragraph and both the exact and substring passes below.
-	const targets = Array.from(tempDiv.querySelectorAll('p'))
-		.map(p => ({ el: p, text: stripHtml(p.outerHTML).trim() }));
+function commonPrefixLength(a: string, b: string): number {
+	const max = Math.min(a.length, b.length);
+	let i = 0;
+	while (i < max && a[i] === b[i]) i++;
+	return i;
+}
+
+function commonSuffixLength(a: string, b: string): number {
+	const max = Math.min(a.length, b.length);
+	let i = 0;
+	while (i < max && a[a.length - 1 - i] === b[b.length - 1 - i]) i++;
+	return i;
+}
+
+const BLOCK_BOUNDARY_TAGS = new Set([
+	'P', 'DIV', 'BLOCKQUOTE', 'LI', 'UL', 'OL', 'PRE', 'FIGCAPTION', 'FIGURE',
+	'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TD', 'TH', 'TR', 'SECTION', 'ARTICLE', 'ASIDE', 'BR',
+]);
+
+interface TextSegment {
+	node: Text;
+	normStart: number;
+	normEnd: number;
+	prevWasSpace: boolean;
+}
+
+interface NormalizedIndex {
+	text: string;
+	segments: TextSegment[];
+}
+
+function closestBlockAncestor(node: Node, root: Element): Element {
+	let cur: Node | null = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+	while (cur && cur !== root) {
+		if (cur.nodeType === Node.ELEMENT_NODE && BLOCK_BOUNDARY_TAGS.has((cur as Element).tagName.toUpperCase())) {
+			return cur as Element;
+		}
+		cur = cur.parentElement;
+	}
+	return root;
+}
+
+function buildNormalizedTextIndex(root: Element): NormalizedIndex {
+	const segments: TextSegment[] = [];
+	let text = '';
+	let prevWasSpace = true;
+	let lastBlock: Element | null = null;
+
+	const doc = root.ownerDocument || document;
+	const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+		acceptNode: (node) => {
+			if (node.parentElement?.closest('script, style, noscript, svg')) {
+				return NodeFilter.FILTER_REJECT;
+			}
+			return NodeFilter.FILTER_ACCEPT;
+		},
+	});
+
+	let node: Node | null;
+	while ((node = walker.nextNode())) {
+		const block = closestBlockAncestor(node, root);
+		if (lastBlock && block !== lastBlock && !prevWasSpace) {
+			text += ' ';
+			prevWasSpace = true;
+		}
+		lastBlock = block;
+
+		const normStart = text.length;
+		const segPrevWasSpace = prevWasSpace;
+		const raw = node.textContent || '';
+		for (let i = 0; i < raw.length; i++) {
+			if (/\s/.test(raw[i])) {
+				if (!prevWasSpace) {
+					text += ' ';
+					prevWasSpace = true;
+				}
+			} else {
+				text += raw[i];
+				prevWasSpace = false;
+			}
+		}
+		segments.push({ node: node as Text, normStart, normEnd: text.length, prevWasSpace: segPrevWasSpace });
+	}
+
+	return { text, segments };
+}
+
+function findSegmentForOffset(segments: TextSegment[], offset: number): TextSegment | null {
+	let lo = 0;
+	let hi = segments.length - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1;
+		const seg = segments[mid];
+		if (offset < seg.normStart) hi = mid - 1;
+		else if (offset >= seg.normEnd) lo = mid + 1;
+		else return seg;
+	}
+	return null;
+}
+
+function domPositionForNormalizedOffset(index: NormalizedIndex, offset: number): { node: Text; offset: number } | null {
+	const seg = findSegmentForOffset(index.segments, offset);
+	if (!seg) return null;
+	const target = offset - seg.normStart;
+	const raw = seg.node.textContent || '';
+	let emitted = 0;
+	let prevWasSpace = seg.prevWasSpace;
+	for (let i = 0; i < raw.length; i++) {
+		const isSpace = /\s/.test(raw[i]);
+		if (isSpace) {
+			if (!prevWasSpace) {
+				if (emitted === target) return { node: seg.node, offset: i };
+				emitted++;
+				prevWasSpace = true;
+			}
+		} else {
+			if (emitted === target) return { node: seg.node, offset: i };
+			emitted++;
+			prevWasSpace = false;
+		}
+	}
+	return null;
+}
+
+// Move leading/trailing <br> and whitespace outside <mark> so markdown
+// conversion never emits `==text  \n==` (which breaks Obsidian highlights).
+function trimMarkEdges(mark: HTMLElement): void {
+	const doc = mark.ownerDocument || document;
+	while (mark.firstChild) {
+		const first = mark.firstChild;
+		if (first.nodeType === Node.ELEMENT_NODE && (first as Element).tagName === 'BR') {
+			mark.before(first);
+		} else if (first.nodeType === Node.TEXT_NODE) {
+			const val = first.nodeValue || '';
+			const lead = val.match(/^\s+/);
+			if (!lead) break;
+			if (lead[0].length === val.length) {
+				mark.before(first);
+			} else {
+				first.nodeValue = val.slice(lead[0].length);
+				mark.before(doc.createTextNode(lead[0]));
+				break;
+			}
+		} else {
+			break;
+		}
+	}
+	while (mark.lastChild) {
+		const last = mark.lastChild;
+		if (last.nodeType === Node.ELEMENT_NODE && (last as Element).tagName === 'BR') {
+			mark.after(last);
+		} else if (last.nodeType === Node.TEXT_NODE) {
+			const val = last.nodeValue || '';
+			const trail = val.match(/\s+$/);
+			if (!trail) break;
+			if (trail[0].length === val.length) {
+				mark.after(last);
+			} else {
+				last.nodeValue = val.slice(0, val.length - trail[0].length);
+				mark.after(doc.createTextNode(trail[0]));
+				break;
+			}
+		} else {
+			break;
+		}
+	}
+}
+
+function wrapSingleRangeWithMark(doc: Document, startNode: Text, startOffset: number, endNode: Text, endOffset: number): HTMLElement | null {
+	const range = doc.createRange();
+	range.setStart(startNode, startOffset);
+	range.setEnd(endNode, endOffset);
+	if (range.collapsed) return null;
+
+	const mark = doc.createElement('mark');
+	try {
+		range.surroundContents(mark);
+	} catch {
+		mark.appendChild(range.extractContents());
+		range.insertNode(mark);
+	}
+	trimMarkEdges(mark);
+	return mark;
+}
+
+// Find `searchText` inside `root` using whitespace-normalized matching (with
+// optional prefix/suffix disambiguation) and wrap it in <mark>. If the matched
+// span crosses multiple block elements (e.g. a multi-paragraph blockquote),
+// wraps each block's portion separately so Turndown doesn't see <mark><p>...</p></mark>.
+function findAndMarkNormalized(
+	root: Element,
+	searchText: string,
+	textQuote?: { prefix?: string; suffix?: string },
+): HTMLElement | null {
+	const normalized = normalizeWhitespace(searchText);
+	if (!normalized) return null;
+
+	const index = buildNormalizedTextIndex(root);
+	const prefix = (textQuote?.prefix || '').replace(/\s+/g, ' ');
+	const suffix = (textQuote?.suffix || '').replace(/\s+/g, ' ');
+
+	let bestStart = -1;
+	let bestScore = -1;
+	for (let from = 0; from <= index.text.length;) {
+		const pos = index.text.indexOf(normalized, from);
+		if (pos === -1) break;
+		const before = index.text.slice(Math.max(0, pos - prefix.length), pos);
+		const after = index.text.slice(pos + normalized.length, pos + normalized.length + suffix.length);
+		const score = commonSuffixLength(before, prefix) + commonPrefixLength(after, suffix);
+		if (score > bestScore) {
+			bestScore = score;
+			bestStart = pos;
+		}
+		from = pos + Math.max(1, normalized.length);
+	}
+	if (bestStart === -1) return null;
+
+	const startPos = domPositionForNormalizedOffset(index, bestStart);
+	const endPos = domPositionForNormalizedOffset(index, bestStart + normalized.length - 1);
+	if (!startPos || !endPos) return null;
+
+	const doc = root.ownerDocument || document;
+	const startBlock = closestBlockAncestor(startPos.node, root);
+	const endBlock = closestBlockAncestor(endPos.node, root);
+
+	if (startBlock === endBlock) {
+		return wrapSingleRangeWithMark(doc, startPos.node, startPos.offset, endPos.node, endPos.offset + 1);
+	}
+
+	// Span crosses block boundaries: collect per-block (first, last) text slices
+	// from the matched segments so each block gets its own clean <mark>.
+	const startSegIdx = index.segments.findIndex(s => s.node === startPos.node);
+	const endSegIdx = index.segments.findIndex(s => s.node === endPos.node);
+	if (startSegIdx === -1 || endSegIdx === -1 || startSegIdx > endSegIdx) return null;
+
+	const blockSpans: Array<{ startNode: Text; startOffset: number; endNode: Text; endOffset: number }> = [];
+	let curBlock: Element | null = null;
+	for (let i = startSegIdx; i <= endSegIdx; i++) {
+		const seg = index.segments[i];
+		if (seg.normEnd <= seg.normStart) continue;
+		const sOff = i === startSegIdx ? startPos.offset : 0;
+		const eOff = i === endSegIdx ? endPos.offset + 1 : (seg.node.textContent?.length ?? 0);
+		if (eOff <= sOff) continue;
+		const block = closestBlockAncestor(seg.node, root);
+		if (block !== curBlock || blockSpans.length === 0) {
+			blockSpans.push({ startNode: seg.node, startOffset: sOff, endNode: seg.node, endOffset: eOff });
+			curBlock = block;
+		} else {
+			const last = blockSpans[blockSpans.length - 1];
+			last.endNode = seg.node;
+			last.endOffset = eOff;
+		}
+	}
 
 	let lastMark: HTMLElement | null = null;
-	sourceParagraphs.forEach(sourceParagraph => {
-		const sourceText = stripHtml(sourceParagraph.outerHTML).trim();
-		if (!sourceText) return;
-		debugLog('Highlights', 'Looking for paragraph:', sourceText);
-
-		// Try an exact whole-paragraph match first.
-		const exact = targets.find(t => t.text === sourceText);
-		if (exact) {
-			debugLog('Highlights', 'Found matching paragraph:', exact.el.outerHTML);
-			lastMark = wrapElementWithMark(exact.el);
-			return;
-		}
-
-		// A sentence highlighted within a paragraph is stored as that fragment
-		// wrapped in a shallow <p>, so it never equals the full paragraph. Mark
-		// the substring inside the containing paragraph (fixes #446 / #852).
-		const container = targets.find(t => t.text.includes(sourceText));
-		if (container) {
-			debugLog('Highlights', 'Found containing paragraph for partial highlight:', container.el.outerHTML);
-			const mark = processInlineContent(sourceParagraph.outerHTML, container.el, true);
-			if (mark) lastMark = mark;
-		}
-	});
+	for (const span of blockSpans) {
+		const mark = wrapSingleRangeWithMark(doc, span.startNode, span.startOffset, span.endNode, span.endOffset);
+		if (mark) lastMark = mark;
+	}
 	return lastMark;
 }
 
-// Locate the text node + offset for a character position within `root`'s
-// concatenated text. Used to build a range that may span multiple text nodes.
-function findTextNodeAtOffset(root: Node, offset: number): { node: Node; index: number } | null {
-	const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-	let consumed = 0;
-	let node: Node | null;
-	while ((node = walker.nextNode())) {
-		const length = node.textContent?.length || 0;
-		if (consumed + length >= offset) return { node, index: offset - consumed };
-		consumed += length;
-	}
-	return null;
-}
-
-// Wrap `searchText` in a <mark>. When `spanInline` is set the match is resolved
-// against the element's full text and may cross inline elements (a link/bold
-// mid-sentence), so it uses extractContents() — surroundContents() throws when
-// a range crosses element boundaries. Callers pass a scoped element in that
-// case; the whole-body fallback stays single-node so a range can't span blocks.
-function processInlineContent(content: string, root: HTMLElement, spanInline = false): HTMLElement | null {
-	const searchText = stripHtml(content).trim();
+function processContentBasedHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement): HTMLElement | null {
+	const searchText = normalizeText(highlight.content);
 	if (!searchText) return null;
-	debugLog('Highlights', 'Searching for text:', searchText);
 
-	if (spanInline) {
-		const index = (root.textContent || '').indexOf(searchText);
-		if (index === -1) return null;
-		const start = findTextNodeAtOffset(root, index);
-		const end = findTextNodeAtOffset(root, index + searchText.length);
-		if (!start || !end) return null;
+	const parser = new DOMParser();
+	const doc = parser.parseFromString(highlight.content, 'text/html');
+	const contentDiv = doc.body;
+	const textQuote = highlight.type === 'text' ? highlight.textQuote : undefined;
 
-		const range = document.createRange();
-		range.setStart(start.node, start.index);
-		range.setEnd(end.node, end.index);
-		if (range.collapsed) return null;
-
-		const mark = document.createElement('mark');
-		mark.appendChild(range.extractContents());
-		range.insertNode(mark);
-		debugLog('Highlights', 'Created mark element:', mark.outerHTML);
-		return mark;
+	// Pass 1: prefer matching inside an element of the same block tag so
+	// duplicate text in a different element type (e.g. <p> vs <td>) picks the
+	// right container.
+	const sourceRoot = contentDiv.firstElementChild;
+	const sourceTag = sourceRoot?.tagName?.toLowerCase();
+	if (sourceTag && sourceTag !== 'div') {
+		const candidates = Array.from(tempDiv.querySelectorAll(sourceTag));
+		for (const candidate of candidates) {
+			const candidateText = normalizeWhitespace(candidate.textContent || '');
+			if (candidateText.includes(searchText)) {
+				const mark = findAndMarkNormalized(candidate, searchText, textQuote);
+				if (mark) return mark;
+			}
+		}
 	}
 
-	// Single text node match: safe for a whole-body search since the range
-	// can't span unrelated blocks.
-	const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-	let node: Node | null;
-	while ((node = walker.nextNode())) {
-		const index = (node.textContent || '').indexOf(searchText);
-		if (index === -1) continue;
-
-		const range = document.createRange();
-		range.setStart(node, index);
-		range.setEnd(node, index + searchText.length);
-
-		const mark = document.createElement('mark');
-		range.surroundContents(mark);
-		debugLog('Highlights', 'Created mark element:', mark.outerHTML);
-		return mark;
-	}
-	return null;
+	// Pass 2: tag-agnostic normalized match across the whole extracted article.
+	// Handles text boxes / callouts / quotes where Defuddle changed the wrapper
+	// tag (e.g. <div> -> <blockquote> or <blockquote> -> <p>) or where the
+	// highlight spans inline formatting (<em>, <strong>, <a>) or line breaks.
+	return findAndMarkNormalized(tempDiv, searchText, textQuote);
 }
